@@ -235,11 +235,17 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
 {
     if (sees_dock)
     {
-        // 码系位姿不可靠时不要进入后续基于码的计算：用 charger_pose_map * current_pose
-        // 反推 map 系机器人位置，与 robot_pose_map 偏差过大则丢弃 sees_dock。
-        const tf2::Transform robot_via_dock = charger_pose_map * current_pose;
-        const double dx = robot_via_dock.getOrigin().x() - robot_pose_map.getOrigin().x();
-        const double dy = robot_via_dock.getOrigin().y() - robot_pose_map.getOrigin().y();
+        // current_pose 是 base_link_dummy 在码系下的位姿，robot_pose_map 是 base_link 在 map 下的位姿。
+        // 先用 charger_pose_map * current_pose 得到 dummy 在 map 下的位姿，再按 base_link_dummy_dis
+        // 换算到 base_link（与本文件其它 base_link_x/y 计算同一约定），然后与 robot_pose_map 比偏差。
+        const tf2::Transform dummy_via_dock = charger_pose_map * current_pose;
+        const double yaw_dummy = tf2::getYaw(dummy_via_dock.getRotation());
+        const double base_link_via_dock_x =
+            dummy_via_dock.getOrigin().x() - params_ptr->base_link_dummy_dis * std::cos(yaw_dummy);
+        const double base_link_via_dock_y =
+            dummy_via_dock.getOrigin().y() - params_ptr->base_link_dummy_dis * std::sin(yaw_dummy);
+        const double dx = base_link_via_dock_x - robot_pose_map.getOrigin().x();
+        const double dy = base_link_via_dock_y - robot_pose_map.getOrigin().y();
         const double deviation = std::hypot(dx, dy);
         if (deviation > params_ptr->max_translation * 1.2)
         {
