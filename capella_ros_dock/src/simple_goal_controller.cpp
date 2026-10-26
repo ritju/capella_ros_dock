@@ -233,25 +233,23 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
     const nav_msgs::msg::Odometry & odom_msg, std::string & state, std::string & infos, bool& b_timeout_current_state,
     nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D*> & collision_checker, const nav2_costmap_2d::Costmap2D & costmap, const std::vector<geometry_msgs::msg::Point> & footprint_vec, const rclcpp::Client<nav2_msgs::srv::ClearEntireCostmap>::SharedPtr & client_clear_entire_local_costmap)
 {
-    if (sees_dock)
+    if (false)
     {
+        // x方向存在3米偏差需要定位
         // current_pose 是 base_link_dummy 在码系下的位姿，robot_pose_map 是 base_link 在 map 下的位姿。
         // 先用 charger_pose_map * current_pose 得到 dummy 在 map 下的位姿，再按 base_link_dummy_dis
         // 换算到 base_link（与本文件其它 base_link_x/y 计算同一约定），然后与 robot_pose_map 比偏差。
-        const tf2::Transform dummy_via_dock = charger_pose_map * current_pose;
-        const double yaw_dummy = tf2::getYaw(dummy_via_dock.getRotation());
-        const double base_link_via_dock_x =
-            dummy_via_dock.getOrigin().x() - params_ptr->base_link_dummy_dis * std::cos(yaw_dummy);
-        const double base_link_via_dock_y =
-            dummy_via_dock.getOrigin().y() - params_ptr->base_link_dummy_dis * std::sin(yaw_dummy);
+        const tf2::Transform robot_via_dock = charger_pose_map * current_pose;
+        const double base_link_via_dock_x = robot_via_dock.getOrigin().x();
+        const double base_link_via_dock_y = robot_via_dock.getOrigin().y();
         const double dx = base_link_via_dock_x - robot_pose_map.getOrigin().x();
         const double dy = base_link_via_dock_y - robot_pose_map.getOrigin().y();
         const double deviation = std::hypot(dx, dy);
-        if (deviation > params_ptr->max_translation * 1.2)
+        if (deviation > params_ptr->max_translation * 2)
         {
             RCLCPP_WARN(logger_,
-                         "current_pose unreliable: deviation %.3f > max_translation %.3f, set sees_dock false",
-                         deviation, params_ptr->max_translation);
+                         "current_pose (%.3f, %.3f) unreliable: deviation %.3f > max_translation %.3f, set sees_dock false",
+                         robot_via_dock.getOrigin().x(), robot_via_dock.getOrigin().y(), deviation, params_ptr->max_translation);
             sees_dock = false;
         }
     }
