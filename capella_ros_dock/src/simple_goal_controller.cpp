@@ -619,18 +619,32 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                         robot_angle_to_buffer_point_yaw = std::atan2(buffer_goal_point_y_base_link - base_link_y,
                                                                         buffer_goal_point_x_base_link - base_link_x);
 
-                        // M1: 强制转到正向行驶朝向，禁止用反向吸收 π 偏差
-                        // yaw_fwd = dummy 对准「前进即朝 buffer」= buffer 方向 - π
+                        // decide drive back or not
+                        // theta_positive: base_link 朝向 buffer 的旋转误差 → 正向行驶
+                        // theta_negative: dummy 朝向 buffer 的旋转误差 → 倒退到 buffer（相机保持对准桩）
                         robot_current_yaw = robot_yaw_charger_;
-                        const double yaw_fwd = angles::normalize_angle(robot_angle_to_buffer_point_yaw - M_PI);
-                        dist_buffer_point_yaw = angles::shortest_angular_distance(robot_current_yaw, yaw_fwd);
-                        drive_back = false;
+                        theta_positive = angles::shortest_angular_distance(
+                            angles::normalize_angle(robot_current_yaw + M_PI),
+                            robot_angle_to_buffer_point_yaw);
+                        theta_negative = angles::shortest_angular_distance(robot_current_yaw,
+                                                                            robot_angle_to_buffer_point_yaw);
+                        if (std::abs(theta_positive) < std::abs(theta_negative))
+                        {
+                            drive_back = false;
+                            dist_buffer_point_yaw = theta_positive;
+                        }
+                        else
+                        {
+                            drive_back = true;
+                            dist_buffer_point_yaw = theta_negative;
+                        }
 
                         theta_angle_to_buffer_point = dist_buffer_point_yaw;
 
                         RCLCPP_DEBUG(logger_, "robot_current_yaw: %.2f", robot_current_yaw);
                         RCLCPP_DEBUG(logger_, "robot_angle_to_buffer_point_yaw: %.2f", robot_angle_to_buffer_point_yaw);
-                        RCLCPP_DEBUG(logger_, "yaw_fwd: %.2f", yaw_fwd);
+                        RCLCPP_DEBUG(logger_, "theta_negative: %.2f", theta_negative);
+                        RCLCPP_DEBUG(logger_, "theta_positive: %.2f", theta_positive);
                         RCLCPP_DEBUG(logger_, "dist_buffer_point: %.2f", dist_buffer_point);
                         RCLCPP_DEBUG(logger_, "dist_buffer_point_yaw: %.2f", dist_buffer_point_yaw);
                         change_state(current_state_, NavigateStates::ANGLE_TO_BUFFER_POINT, clock_->now().seconds(), params_ptr->timeout_angle_to_buffer_point);

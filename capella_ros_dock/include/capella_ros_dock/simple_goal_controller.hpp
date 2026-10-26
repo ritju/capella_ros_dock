@@ -224,6 +224,7 @@ double robot_angle_to_buffer_point_yaw;
 double robot_current_yaw;
 double robot_current_yaw_positive;
 bool drive_back = false;
+double theta_positive, theta_negative;
 
 rclcpp::Time last_time_cannot_see_dock;
 rclcpp::Time now_time_cannot_see_dock;
