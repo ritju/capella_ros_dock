@@ -516,10 +516,9 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                 RCLCPP_WARN_THROTTLE(logger_, *clock_, 3000, "%s", infos.c_str());
             }
 
-            // before actually begin rotation, collision_check first
-            // current_state: LOOKUP_MARKER
+            // M3: 旋转碰撞改短窗预测
             double remaining_rotation_time = std::abs(dist_angle / servo_vel->angular.z);
-            double predict_time = std::min(double(params_ptr->collision_predict_time), remaining_rotation_time);
+            double predict_time = std::min(0.3, remaining_rotation_time);
             RCLCPP_DEBUG(logger_, "predict_time: %.2f", predict_time);
             if (params_ptr->collision_check)
             {
@@ -527,6 +526,9 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                                                     predict_time, params_ptr->cmd_vel_hz, params_ptr->odom_twist_scale);
                 if (stop_for_collision(cost_value, servo_vel, true, client_clear_entire_local_costmap))
                 {
+                    RCLCPP_WARN(logger_,
+                                "LOOKUP_MARKER rotation blocked by collision (pred_time=%.2f remaining=%.2f)",
+                                predict_time, remaining_rotation_time);
                     return servo_vel;
                 }
             }
@@ -601,8 +603,11 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
 
                         tf_before_angle_to_buffer_point = robot_pose_map;
 
-                        double buffer_goal_point_x_base_link = buffer_goal_point_x - params_ptr->base_link_dummy_dis;
-                        double buffer_goal_point_y_base_link = buffer_goal_point_y;
+                        // M2: buffer 点按真实 yaw 换算到 base_link，与 base_link_x/y 同一约定
+                        double buffer_goal_point_x_base_link = buffer_goal_point_x
+                            - params_ptr->base_link_dummy_dis * std::cos(robot_yaw_charger_);
+                        double buffer_goal_point_y_base_link = buffer_goal_point_y
+                            - params_ptr->base_link_dummy_dis * std::sin(robot_yaw_charger_);
                         RCLCPP_DEBUG(logger_, "buffer_goal_point_x_base_link: %.2f, buffer_goal_point_y_base_link: %.2f",
                             buffer_goal_point_x_base_link, buffer_goal_point_y_base_link);
 
@@ -614,30 +619,18 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                         robot_angle_to_buffer_point_yaw = std::atan2(buffer_goal_point_y_base_link - base_link_y,
                                                                         buffer_goal_point_x_base_link - base_link_x);
 
-                        // decide drive back or not
+                        // M1: 强制转到正向行驶朝向，禁止用反向吸收 π 偏差
+                        // yaw_fwd = dummy 对准「前进即朝 buffer」= buffer 方向 - π
                         robot_current_yaw = robot_yaw_charger_;
-                        theta_positive = angles::shortest_angular_distance(
-                            angles::normalize_angle(robot_current_yaw + M_PI),
-                            robot_angle_to_buffer_point_yaw);
-                        theta_negative = angles::shortest_angular_distance(robot_current_yaw,
-                                                                            robot_angle_to_buffer_point_yaw);
-                        if (std::abs(theta_positive) < std::abs(theta_negative))
-                        {
-                            drive_back = false;
-                            dist_buffer_point_yaw = theta_positive;
-                        }
-                        else
-                        {
-                            drive_back = true;
-                            dist_buffer_point_yaw = theta_negative;
-                        }
+                        const double yaw_fwd = angles::normalize_angle(robot_angle_to_buffer_point_yaw - M_PI);
+                        dist_buffer_point_yaw = angles::shortest_angular_distance(robot_current_yaw, yaw_fwd);
+                        drive_back = false;
 
                         theta_angle_to_buffer_point = dist_buffer_point_yaw;
 
                         RCLCPP_DEBUG(logger_, "robot_current_yaw: %.2f", robot_current_yaw);
                         RCLCPP_DEBUG(logger_, "robot_angle_to_buffer_point_yaw: %.2f", robot_angle_to_buffer_point_yaw);
-                        RCLCPP_DEBUG(logger_, "theta_negative: %.2f", theta_negative);
-                        RCLCPP_DEBUG(logger_, "theta_positive: %.2f", theta_positive);
+                        RCLCPP_DEBUG(logger_, "yaw_fwd: %.2f", yaw_fwd);
                         RCLCPP_DEBUG(logger_, "dist_buffer_point: %.2f", dist_buffer_point);
                         RCLCPP_DEBUG(logger_, "dist_buffer_point_yaw: %.2f", dist_buffer_point_yaw);
                         change_state(current_state_, NavigateStates::ANGLE_TO_BUFFER_POINT, clock_->now().seconds(), params_ptr->timeout_angle_to_buffer_point);
@@ -687,28 +680,6 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         }
         else
         {
-            // before rotation, collision_check first
-            double x, y, theta;
-            x = robot_pose_map.getOrigin().getX();
-            y = robot_pose_map.getOrigin().getY();
-            theta = tf2::getYaw(robot_pose_map.getRotation());
-            double cost = collision_checker.footprintCostAtPose(x, y, theta, footprint_vec);
-            log_footprint_points(footprint_vec, x, y, theta);
-            if ((cost >= static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE)) && params_ptr->collision_check)
-            {
-                // D4: 记录碰撞阻塞时长
-                note_collision_blocked();
-                RCLCPP_DEBUG(logger_, "cost value: %.2f >= %.2f", cost, static_cast<double>(nav2_costmap_2d::LETHAL_OBSTACLE));
-                servo_vel->angular.z = 0.0;
-                return servo_vel;
-            }
-            else
-            {
-                RCLCPP_DEBUG(logger_, "cost value: %.2f, go on ......", cost);
-                RCLCPP_DEBUG(logger_, "collision_check: %s", params_ptr->collision_check ? "true" : "false");
-            }
-
-
             bound_rotation(angle_dist, params_ptr->min_rotation, params_ptr->max_rotation);
             if(std::abs(angle_dist) < params_ptr->min_rotation)                  // 0.1 => 0.08 => raw_vel output 0
             {
@@ -717,10 +688,9 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
             servo_vel->angular.z = angle_dist;
             RCLCPP_DEBUG(logger_, "linear_x: %.2f, angular.z: %.2f", servo_vel->linear.x, servo_vel->angular.z);
 
-            // before actually begin rotation, collision_check first
-            // current state: ANGLE_TO_BUFFER_POINT
+            // M3: 旋转碰撞改短窗预测，当前 footprint LETHAL 不再一票否决
             double remaining_rotation_time = std::abs(dist_buffer_point_yaw / servo_vel->angular.z);
-            double predict_time = std::min(double(params_ptr->collision_predict_time), remaining_rotation_time);
+            double predict_time = std::min(0.3, remaining_rotation_time);
             RCLCPP_DEBUG(logger_, "predict_time: %.2f", predict_time);
             if (params_ptr->collision_check)
             {
@@ -728,6 +698,9 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                                                    predict_time, params_ptr->cmd_vel_hz, params_ptr->odom_twist_scale);
                 if (stop_for_collision(cost_value, servo_vel, true, client_clear_entire_local_costmap))
                 {
+                    RCLCPP_WARN(logger_,
+                                "ANGLE_TO_BUFFER_POINT rotation blocked by collision (pred_time=%.2f remaining=%.2f)",
+                                predict_time, remaining_rotation_time);
                     return servo_vel;
                 }
             }
@@ -902,10 +875,9 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
             bound_rotation(dist_yaw_map, params_ptr->min_rotation, params_ptr->max_rotation);
             servo_vel->angular.z = dist_yaw_map;
 
-            // before actually begin rotation, collision_check first
-            // current state: ANGLE_TO_X_POSITIVE_ORIENTATION
+            // M3: 旋转碰撞改短窗预测
             double remaining_rotation_time = std::abs(dist_yaw_map / servo_vel->angular.z);
-            double predict_time = std::min(double(params_ptr->collision_predict_time), remaining_rotation_time);
+            double predict_time = std::min(0.3, remaining_rotation_time);
             RCLCPP_DEBUG(logger_, "predict_time: %.2f", predict_time);
             if (params_ptr->collision_check)
             {
@@ -913,6 +885,9 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                                                    predict_time, params_ptr->cmd_vel_hz, params_ptr->odom_twist_scale);
                 if (stop_for_collision(cost_value, servo_vel, true, client_clear_entire_local_costmap))
                 {
+                    RCLCPP_WARN(logger_,
+                                "ANGLE_TO_X_POSITIVE_ORIENTATION rotation blocked by collision (pred_time=%.2f remaining=%.2f)",
+                                predict_time, remaining_rotation_time);
                     return servo_vel;
                 }
             }
@@ -976,8 +951,8 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
             bound_rotation(ang, 0.05, 0.10);
             RCLCPP_DEBUG(logger_, "bound angle: %.2f", ang);
             servo_vel = geometry_msgs::msg::Twist();
-            // fix bug when robot had angle to marker but y coord error or odom data error,  7 degree
-            if (std::abs(ang_save) < params_ptr->angle_to_goal_angle_converged || (sees_dock && std::abs(std::abs(current_angle) - M_PI) <  0.122173)) {
+            // M1: 删除 |current_angle|≈π 假收敛旁路 —— π 是颠倒朝向，不能当已对准
+            if (std::abs(ang_save) < params_ptr->angle_to_goal_angle_converged) {
                 change_state(current_state_, NavigateStates::GO_TO_GOAL_POSITION, clock_->now().seconds(), params_ptr->timeout_go_to_goal_position );
                 pose_x_init_recoreded_ = false;
                 RCLCPP_DEBUG(logger_, " ******** change to state GO_TO_GOAL_POSITION ******** ");
