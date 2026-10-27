@@ -233,25 +233,40 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
     const nav_msgs::msg::Odometry & odom_msg, std::string & state, std::string & infos, bool& b_timeout_current_state,
     nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D*> & collision_checker, const nav2_costmap_2d::Costmap2D & costmap, const std::vector<geometry_msgs::msg::Point> & footprint_vec, const rclcpp::Client<nav2_msgs::srv::ClearEntireCostmap>::SharedPtr & client_clear_entire_local_costmap)
 {
-    if (false)
+    // 调试：定位 x 方向 3-5m 偏差。纯打印，不 gate。
+    // current_pose = dummy 在 charger 系；robot_pose_map = base_link 在 map 系；charger_pose_map = charger 在 map 系。
     {
-        // x方向存在3米偏差需要定位
-        // current_pose 是 base_link_dummy 在码系下的位姿，robot_pose_map 是 base_link 在 map 下的位姿。
-        // 先用 charger_pose_map * current_pose 得到 dummy 在 map 下的位姿，再按 base_link_dummy_dis
-        // 换算到 base_link（与本文件其它 base_link_x/y 计算同一约定），然后与 robot_pose_map 比偏差。
+        const double cur_x = current_pose.getOrigin().x();
+        const double cur_y = current_pose.getOrigin().y();
+        const double cur_yaw = tf2::getYaw(current_pose.getRotation());
+        const double chg_x = charger_pose_map.getOrigin().x();
+        const double chg_y = charger_pose_map.getOrigin().y();
+        const double chg_yaw = tf2::getYaw(charger_pose_map.getRotation());
+        const double map_x = robot_pose_map.getOrigin().x();
+        const double map_y = robot_pose_map.getOrigin().y();
+        const double map_yaw = tf2::getYaw(robot_pose_map.getRotation());
+
         const tf2::Transform robot_via_dock = charger_pose_map * current_pose;
-        const double base_link_via_dock_x = robot_via_dock.getOrigin().x();
-        const double base_link_via_dock_y = robot_via_dock.getOrigin().y();
-        const double dx = base_link_via_dock_x - robot_pose_map.getOrigin().x();
-        const double dy = base_link_via_dock_y - robot_pose_map.getOrigin().y();
+        const double via_x = robot_via_dock.getOrigin().x();
+        const double via_y = robot_via_dock.getOrigin().y();
+        const double via_yaw = tf2::getYaw(robot_via_dock.getRotation());
+
+        const double bl_dis = params_ptr->base_link_dummy_dis;
+        const double bl_x = via_x - bl_dis * std::cos(via_yaw);
+        const double bl_y = via_y - bl_dis * std::sin(via_yaw);
+        const double dx = bl_x - map_x;
+        const double dy = bl_y - map_y;
         const double deviation = std::hypot(dx, dy);
-        if (deviation > params_ptr->max_translation * 2)
-        {
-            RCLCPP_WARN(logger_,
-                         "current_pose (%.3f, %.3f) unreliable: deviation %.3f > max_translation %.3f, set sees_dock false",
-                         robot_via_dock.getOrigin().x(), robot_via_dock.getOrigin().y(), deviation, params_ptr->max_translation);
-            sees_dock = false;
-        }
+
+        RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000,
+            "[gate_dbg] current_pose(dummy@charger)=(%.3f, %.3f, %.3f)  charger_pose_map=(%.3f, %.3f, %.3f)  robot_pose_map(base@map)=(%.3f, %.3f, %.3f)",
+            cur_x, cur_y, cur_yaw, chg_x, chg_y, chg_yaw, map_x, map_y, map_yaw);
+        RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000,
+            "[gate_dbg] robot_via_dock(dummy@map)=(%.3f, %.3f, %.3f)  base_link_via_dock=(%.3f, %.3f)  base_link_dummy_dis=%.3f",
+            via_x, via_y, via_yaw, bl_x, bl_y, bl_dis);
+        RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000,
+            "[gate_dbg] dx=%.3f  dy=%.3f  deviation=%.3f  sees_dock=%d",
+            dx, dy, deviation, sees_dock ? 1 : 0);
     }
     save_all_poses_infos(robot_pose_map, current_pose, charger_pose_map, sees_dock);
 
