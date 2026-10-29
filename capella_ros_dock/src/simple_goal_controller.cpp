@@ -757,10 +757,10 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
 
         //在INIT 或 lookup_marker中设置
         dist_buffer_point -= delta_time_ * std::abs(odom_msg.twist.twist.linear.x);
-        double dist_y = dist_buffer_point;
-        log_move_to_buffer_progress(odom_msg.twist.twist.linear.x, dist_buffer_point, dist_y,
+        double dist_remaining = dist_buffer_point;
+        log_move_to_buffer_progress(odom_msg.twist.twist.linear.x, dist_buffer_point, dist_remaining,
                                     robot_pose_map.getOrigin().getX(), robot_pose_map.getOrigin().getY());
-        if (std::abs(dist_y) < params_ptr->tolerance_r)
+        if (std::abs(dist_remaining) < params_ptr->tolerance_r)
         {
             RCLCPP_DEBUG(logger_, "change state to angle_to_x_positive_orientation");
             tf_after_move_to_buffer_point = robot_pose_map;
@@ -774,7 +774,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         }
         else
         {
-            double translate_velocity = dist_y;
+            double translate_velocity = dist_remaining;
             if(drive_back)
             {
                 translate_velocity *= -1;
@@ -1751,12 +1751,12 @@ void SimpleGoalController::log_base_link_offset(double base_link_x, double base_
     RCLCPP_DEBUG(logger_, "base_link: x: %.2f, y: %.2f", base_link_x, base_link_y);
 }
 
-void SimpleGoalController::log_move_to_buffer_progress(double odom_linear_x, double dist_buffer_point, double dist_y,
+void SimpleGoalController::log_move_to_buffer_progress(double odom_linear_x, double dist_buffer_point, double dist_remaining,
                                                        double robot_map_x, double robot_map_y) const
 {
     RCLCPP_DEBUG(logger_, "odom_msg.linear_x: %.2f, delta_time: %.2f", odom_linear_x, delta_time_);
-    RCLCPP_DEBUG(logger_, "dist_buffer_point: %.2f, dist_y: %.2f, robot_map: (%.2f, %.2f)",
-                 dist_buffer_point, dist_y, robot_map_x, robot_map_y);
+    RCLCPP_DEBUG(logger_, "dist_buffer_point: %.2f, dist_remaining: %.2f, robot_map: (%.2f, %.2f)",
+                 dist_buffer_point, dist_remaining, robot_map_x, robot_map_y);
 }
 
 void SimpleGoalController::log_angle_to_x_progress(double robot_yaw_map, double theta_charger_to_robot, double dist_yaw_map) const

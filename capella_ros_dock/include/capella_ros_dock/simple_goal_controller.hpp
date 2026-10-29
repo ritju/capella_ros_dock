@@ -189,7 +189,7 @@ void log_footprint_points(const std::vector<geometry_msgs::msg::Point> & footpri
 void log_robot_charger_pose_in_map(double robot_x, double robot_y, double charger_x, double charger_y) const;
 void log_angle_to_charger_direction(double angle_robot, double angle_charger_to_robot, double dist_angle) const;
 void log_base_link_offset(double base_link_x, double base_link_y) const;
-void log_move_to_buffer_progress(double odom_linear_x, double dist_buffer_point, double dist_y, double robot_map_x, double robot_map_y) const;
+void log_move_to_buffer_progress(double odom_linear_x, double dist_buffer_point, double dist_remaining, double robot_map_x, double robot_map_y) const;
 void log_angle_to_x_progress(double robot_yaw_map, double theta_charger_to_robot, double dist_yaw_map) const;
 
 // 保存充电桩在map下的位姿信息和机器人在map和充电桩下的位姿信息
