@@ -135,5 +135,7 @@ coord_optimize:
     thre_moving_angular: 0.001
     score_decline_rate: 0.999985
     score_weight_similarity: 0.7 # score_weight_radius = (1.0 - score_weight_similarity)
+    pose_timeout_sec: 0.5
+    odom_timeout_sec: 0.5
 
   

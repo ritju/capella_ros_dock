@@ -30,6 +30,8 @@ namespace capella_ros_dock
                 this->declare_parameter("thre_moving_angular", 0.01);
                 this->declare_parameter("score_decline_rate", 0.999);
                 this->declare_parameter("score_weight_similarity", 0.5);
+                this->declare_parameter("pose_timeout_sec", 0.5);
+                this->declare_parameter("odom_timeout_sec", 0.5);
 
                 // get parameters
                 this->thre_odom_data_valid_count_ = this->get_parameter("thre_odom_data_valid_count").get_value<int>();
@@ -37,9 +39,11 @@ namespace capella_ros_dock
                 this->thre_moving_angular_        = this->get_parameter("thre_moving_angular").get_value<double>();
                 this->score_decline_rate_         = this->get_parameter("score_decline_rate").get_value<double>();
                 this->score_weight_similarity_    = this->get_parameter("score_weight_similarity").get_value<double>();
+                this->pose_timeout_sec_           = this->get_parameter("pose_timeout_sec").get_value<double>();
+                this->odom_timeout_sec_           = this->get_parameter("odom_timeout_sec").get_value<double>();
 
                 marker_pose_out_ = MarkerPose();
-                marker_pose_out_.pose.header.stamp = this->get_clock()->now();
+                marker_pose_out_.pose.header.stamp = rclcpp::Time(0);
                 marker_pose_out_.pose.header.frame_id = std::string("charger");
                 marker_pose_out_.pose.pose.position.x = 0.0;
                 marker_pose_out_.pose.pose.position.y = 0.0;
@@ -69,10 +73,13 @@ namespace capella_ros_dock
                 // get tf from map to base_link as last data
                 geometry_msgs::msg::TransformStamped tf_stamped_msg;
                 tf2::Stamped<tf2::Transform> tf_stamped;
+                tf_baselink_current.setIdentity();
                 if (getTransform("map", "base_link", tf_stamped_msg))
                 {
                         tf2::fromMsg(tf_stamped_msg, tf_stamped);
                         tf_baselink_last = static_cast<tf2::Transform>(tf_stamped);
+                        tf_baselink_current = tf_baselink_last;
+                        have_map_to_baselink_ = true;
                 }
                 else
                 {
@@ -98,6 +105,8 @@ namespace capella_ros_dock
         
         void CoordOptimize::marker_pose_sub_callback(MarkerPose::ConstSharedPtr msg)
         {                       
+                marker_pose_rx_time_ = this->get_clock()->now().seconds();
+                has_valid_marker_pose_ = true;
                 marker_pose_in_ = *msg;
 
                 this->similarity_marker_ = marker_pose_in_.similarity;
@@ -114,6 +123,8 @@ namespace capella_ros_dock
 
         void CoordOptimize::odom_sub_callback(Odom::ConstSharedPtr msg)
         {               
+                odom_rx_time_ = this->get_clock()->now().seconds();
+                has_odom_ = true;
                 odom_current_ = *msg;
                 linear_ = odom_current_.twist.twist.linear.x;
                 angular_ = odom_current_.twist.twist.angular.z;
@@ -220,25 +231,43 @@ namespace capella_ros_dock
         void CoordOptimize::marker_visible_callback(MarkerVisible::ConstSharedPtr msg)
         {
                 marker_visible_ = *msg;
-                if (marker_visible_.marker_visible)
-                {
-                        marker_pose_last_time_ = now().seconds();
-                        marker_pose_init_ = true;
-                }
         }
 
         void CoordOptimize::marker_pose_out_timer_callback()
         {
+                const double now_sec = this->get_clock()->now().seconds();
+                const bool pose_fresh = has_valid_marker_pose_ &&
+                        (now_sec - marker_pose_rx_time_) <= pose_timeout_sec_;
+                const bool odom_fresh = has_odom_ &&
+                        (now_sec - odom_rx_time_) <= odom_timeout_sec_;
+
+                // get TF from pre_time to now_time
+                tf2::convert(odom_current_.pose.pose, tf_odom_current_);
+                tf_odom_last_to_current_ = (tf_odom_last_ * tf_baselink_to_baselink_dummy_).inverse() * (tf_odom_current_ * tf_baselink_to_baselink_dummy_) ;
+
+                if (!pose_fresh)
+                {
+                        // 无有效数据源或数据超时：停止发布位姿与 TF，避免用旧时间戳/旧位姿持续广播 TF_OLD_DATA。
+                        // 同时清空预测与打分基线，恢复后重新从新一帧 marker 位姿开始。
+                        using_predict_pose_ = false;
+                        has_published_pose_ = false;
+                        score_last_ = 0.0;
+                        score_predict_ = 0.0;
+                        score_marker_best_motionless_ = 0.0;
+                        predict_count_ = 0;
+                        coord_state_current_.code = CoordStateCode::INIT;
+                        coord_state_last_.code = CoordStateCode::INIT;
+                        tf_odom_last_ = tf_odom_current_;
+                        tf_baselink_baseline_valid_ = false;
+                        return;
+                }
+
                 tf2::Transform tf_marker;
                 tf2::convert(marker_pose_in_.pose.pose, tf_marker);
                 double marker_x, marker_y, marker_theta;
                 marker_x = tf_marker.getOrigin().getX();
                 marker_y = tf_marker.getOrigin().getY();
                 marker_theta = tf2::getYaw(tf_marker.getRotation());
-                
-                // get TF from pre_time to now_time
-                tf2::convert(odom_current_.pose.pose, tf_odom_current_);
-                tf_odom_last_to_current_ = (tf_odom_last_ * tf_baselink_to_baselink_dummy_).inverse() * (tf_odom_current_ * tf_baselink_to_baselink_dummy_) ;
 
                 // get tf from map to base_link as current data
                 geometry_msgs::msg::TransformStamped tf_stamped_msg;
@@ -247,14 +276,24 @@ namespace capella_ros_dock
                 {
                         tf2::fromMsg(tf_stamped_msg, tf_stamped);
                         tf_baselink_current = static_cast<tf2::Transform>(tf_stamped);
+                        have_map_to_baselink_ = true;
                 }
                 else
                 {
-                        RCLCPP_WARN(get_logger(), "cann't get tf from map to base_link");
-                        tf_baselink_current.setIdentity();
+                        // 查询失败时沿用上一次有效值，不能用 identity 覆盖导致预测姿态旋转跳变
+                        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                "cann't get tf from map to base_link");
                 }
 
-                tf_baselink_last_to_current = tf_baselink_last.inverse() * tf_baselink_current;
+                if (tf_baselink_baseline_valid_)
+                {
+                        tf_baselink_last_to_current = tf_baselink_last.inverse() * tf_baselink_current;
+                }
+                else
+                {
+                        tf_baselink_last_to_current.setIdentity();
+                        tf_baselink_baseline_valid_ = true;
+                }
 
                 // update tf_odom_last_to_current by using tf_base_link_last_to_current's orientation
                 tf_odom_last_to_current_.setRotation(tf_baselink_last_to_current.getRotation());
@@ -377,7 +416,6 @@ namespace capella_ros_dock
 
                                         // update pose
                                         marker_pose_out_ = marker_pose_in_;
-                                        marker_pose_out_.pose.header.stamp = this->get_clock()->now();
 
                                         x_best_ = this->x_in_;
                                         y_best_ = this->y_in_;
@@ -398,7 +436,6 @@ namespace capella_ros_dock
                                         
                                         // update pose's stamp
                                         marker_pose_out_ = marker_pose_out_last_;
-                                        marker_pose_out_.pose.header.stamp = this->get_clock()->now();
                                 }
                                 this->predict_count_ = 0;
                         } // end of marker_visible:true + stopping
@@ -417,6 +454,14 @@ namespace capella_ros_dock
                         using_predict_pose_ = true;
                 }
                 
+                if (using_predict_pose_ && (!odom_fresh || !has_published_pose_))
+                {
+                        // 预测依赖 odom 增量；odom 超时或尚无一次有效发布时不做预测发布
+                        using_predict_pose_ = false;
+                        tf_odom_last_ = tf_odom_current_;
+                        return;
+                }
+
                 if (using_predict_pose_)
                 {
                         // get TF of pre_time from charger frame to base_link_dummy frame;          
@@ -436,13 +481,15 @@ namespace capella_ros_dock
                         tf_old = static_cast<tf2::Transform>(tf_stamped);
                         tf_new = tf_old * tf_odom_last_to_current_;
                         tf2::toMsg(tf_new, marker_pose_out_.pose.pose);
-                        marker_pose_out_.pose.header.frame_id = marker_pose_out_.pose.header.frame_id;
-                        marker_pose_out_.pose.header.stamp = this->get_clock()->now();
-                        marker_pose_out_.marker_id = marker_pose_out_.marker_id;
-                        marker_pose_out_.similarity = marker_pose_out_.similarity;
-                        marker_pose_out_.radius = marker_pose_out_.radius;
+                        marker_pose_out_.pose.header.frame_id = std::string("charger");
+                        marker_pose_out_.marker_id = marker_pose_out_last_.marker_id;
+                        marker_pose_out_.similarity = marker_pose_out_last_.similarity;
+                        marker_pose_out_.radius = marker_pose_out_last_.radius;
                 }
 
+                // 单一时间戳出口：统一使用发布时刻，避免与输入图像时间戳混用导致 TF_OLD_DATA
+                marker_pose_out_.pose.header.frame_id = std::string("charger");
+                marker_pose_out_.pose.header.stamp = this->get_clock()->now();
         
                 // publish topic /pose_with_id_optimize
                 marker_pose_out_pub_->publish(marker_pose_out_);
@@ -485,6 +532,7 @@ namespace capella_ros_dock
                 this->theta_out_last_ = this->theta_out_;
 
                 // save states
+                has_published_pose_ = true;
                 tf_odom_last_ = tf_odom_current_;
                 marker_pose_out_last_ = marker_pose_out_;
                 score_last_ = score_predict_;
@@ -533,9 +581,4 @@ namespace capella_ros_dock
 }
 
 RCLCPP_COMPONENTS_REGISTER_NODE(capella_ros_dock::CoordOptimize)
-
-
-
-
-
 

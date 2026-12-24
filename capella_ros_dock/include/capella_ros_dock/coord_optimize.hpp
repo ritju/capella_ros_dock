@@ -88,9 +88,15 @@ namespace capella_ros_dock
 
                 double x_best_, y_best_, theta_best_, similarity_best_, radius_best_;
                 MarkerVisible marker_visible_;
-                bool marker_pose_init_{false};
-                float marker_pose_timeout_ = 60.0;
-                float marker_pose_last_time_;
+                // 数据新鲜度：以订阅到达时间判定数据源是否存活
+                bool has_valid_marker_pose_{false};
+                double marker_pose_rx_time_{0.0};
+                bool has_odom_{false};
+                double odom_rx_time_{0.0};
+                double pose_timeout_sec_{0.5};
+                double odom_timeout_sec_{0.5};
+                // 是否已有一次真正发布的位姿，避免用未初始化的 marker_pose_out_last_ 做预测
+                bool has_published_pose_{false};
                 double linear_, angular_;
 
                 bool tf_baselink_to_baselink_dummy_bool_{false};
@@ -128,6 +134,8 @@ namespace capella_ros_dock
 
                 tf2::Transform tf_baselink_current, tf_baselink_last;
                 tf2::Transform tf_baselink_last_to_current;
+                bool tf_baselink_baseline_valid_{true};
+                bool have_map_to_baselink_{false};
 
                 // threshold value for moving or not 
                 double thre_moving_linear_ = 0.01;
@@ -160,7 +168,6 @@ namespace capella_ros_dock
 
 
 #endif
-
 
 
 
