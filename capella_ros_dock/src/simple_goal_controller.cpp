@@ -115,6 +115,7 @@ void SimpleGoalController::initialize_goal(const CmdPath & cmd_path, const tf2::
     }
     delta_offset_ = delta;
     current_state_ = NavigateStates::INIT;
+    buffer_point2_valid_ = false;
     bluetooth_lost_since_ = -1.0;
     collision_blocked_accum_ = 0.0;
     last_collision_blocked_time_ = -1.0;
@@ -123,6 +124,7 @@ void SimpleGoalController::reset()
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     goal_points_.clear();
+    buffer_point2_valid_ = false;
     bluetooth_lost_since_ = -1.0;
     collision_blocked_accum_ = 0.0;
     last_collision_blocked_time_ = -1.0;
@@ -441,6 +443,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
 
             buffer_point2_x_map = tf_map_to_buffer_point2.getOrigin().getX();
             buffer_point2_y_map = tf_map_to_buffer_point2.getOrigin().getY();
+            buffer_point2_valid_ = true;
             RCLCPP_INFO(logger_, "buffer point2: (%.2f, %.2f)", buffer_point2_x_map, buffer_point2_y_map);
 
             // pub /marker_buffer_point2
@@ -472,6 +475,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         }    // end of garage_test = true
         else // garage_test = false
         {
+            buffer_point2_valid_ = false;
             change_state(current_state_, NavigateStates::LOOKUP_MARKER, clock_->now().seconds(), params_ptr->timeout_lookup_marker);
         } // end of garage_test = false
 
@@ -788,11 +792,28 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
             servo_vel->linear.x = translate_velocity;
             RCLCPP_DEBUG(logger_, "linear_x: %.2f, angular.z: %.2f", servo_vel->linear.x, servo_vel->angular.z);
 
-            //if (params_ptr->garage_test && dist_buffer_point > 0.2)
             if (dist_buffer_point > 0.2)
             {
-                auto theta_buffer_point2_to_robot_current = std::atan2(robot_y_map_ - buffer_point2_y_map, robot_x_map_ - buffer_point2_x_map);
-                auto dist_buffer_point_yaw_now = angles::shortest_angular_distance(robot_yaw_map_, theta_buffer_point2_to_robot_current);
+                double theta_buffer_point_to_robot_current = 0.0;
+                if (buffer_point2_valid_)
+                {
+                    theta_buffer_point_to_robot_current = std::atan2(robot_y_map_ - buffer_point2_y_map, robot_x_map_ - buffer_point2_x_map);
+                }
+                else
+                {
+                    // 普通 buffer point: 用 charger 系下的 buffer_goal_point 与机器人位姿计算期望朝向,
+                    // 再换算到 map 系 base_link yaw。drive_back=true 时车头背向目标, 行进方向为倒车。
+                    double dx_charger = buffer_goal_point_x - robot_x_charger_;
+                    double dy_charger = buffer_goal_point_y - robot_y_charger_;
+                    if (drive_back)
+                    {
+                        dx_charger = -dx_charger;
+                        dy_charger = -dy_charger;
+                    }
+                    const double charger_yaw_map = tf2::getYaw(tf_charger_map_.getRotation());
+                    theta_buffer_point_to_robot_current = charger_yaw_map + std::atan2(dy_charger, dx_charger);
+                }
+                auto dist_buffer_point_yaw_now = angles::shortest_angular_distance(robot_yaw_map_, theta_buffer_point_to_robot_current);
                 bound_rotation(dist_buffer_point_yaw_now, params_ptr->go_to_goal_rotation_min, params_ptr->go_to_goal_rotation_max);
                 servo_vel->angular.z = dist_buffer_point_yaw_now;
             }

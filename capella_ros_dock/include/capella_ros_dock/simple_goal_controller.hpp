@@ -297,7 +297,9 @@ rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr marker_undock_coll
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr marker_undock_collision_point_pub_;
 rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr marker_undock_point_loop_pub_;
 
-double buffer_point2_x_map, buffer_point2_y_map;
+double buffer_point2_x_map = 0.0;
+double buffer_point2_y_map = 0.0;
+bool buffer_point2_valid_ = false;
 
 // 连续看不到码的起始时刻(秒), <0 表示当前看得到码
 double marker_unseen_since_ = -1.0;
