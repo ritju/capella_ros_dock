@@ -18,6 +18,8 @@ namespace
 {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr int64_t kMaxSessionCount = 105;
+constexpr int kPruneBatchSize = 15;
 
 const char * kCreateTablesSql =
   "CREATE TABLE IF NOT EXISTS dock_perf_sessions ("
@@ -67,6 +69,11 @@ void warn(const std::string & message)
   std::fprintf(stderr, "[dock_perf] %s\n", message.c_str());
 }
 
+void info(const std::string & message)
+{
+  std::fprintf(stderr, "[dock_perf] %s\n", message.c_str());
+}
+
 std::string lower_copy(const char * value)
 {
   std::string result(value ? value : "");
@@ -74,6 +81,70 @@ std::string lower_copy(const char * value)
     result.begin(), result.end(), result.begin(),
     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return result;
+}
+
+bool query_session_count(sqlite3 * db, int64_t & count)
+{
+  if (db == nullptr) {
+    return false;
+  }
+  sqlite3_stmt * stmt = nullptr;
+  if (sqlite3_prepare_v2(
+      db, "SELECT COUNT(*) FROM dock_perf_sessions;", -1, &stmt, nullptr) != SQLITE_OK)
+  {
+    warn("session count prepare failed: " + std::string(sqlite3_errmsg(db)));
+    return false;
+  }
+  const int rc = sqlite3_step(stmt);
+  bool ok = false;
+  if (rc == SQLITE_ROW) {
+    count = sqlite3_column_int64(stmt, 0);
+    ok = true;
+  } else {
+    warn("session count query failed: " + std::string(sqlite3_errmsg(db)));
+  }
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
+bool delete_oldest_sessions(sqlite3 * db, int batch)
+{
+  if (db == nullptr || batch <= 0) {
+    return false;
+  }
+
+  const char * delete_phases_sql =
+    "DELETE FROM dock_perf_phases WHERE session_id IN ("
+    "  SELECT session_id FROM dock_perf_sessions "
+    "  ORDER BY id ASC LIMIT ?);";
+  sqlite3_stmt * stmt = nullptr;
+  if (sqlite3_prepare_v2(db, delete_phases_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    warn("prune phases prepare failed: " + std::string(sqlite3_errmsg(db)));
+    return false;
+  }
+  sqlite3_bind_int(stmt, 1, batch);
+  int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    warn("prune phases failed: " + std::string(sqlite3_errmsg(db)));
+    return false;
+  }
+
+  const char * delete_sessions_sql =
+    "DELETE FROM dock_perf_sessions WHERE id IN ("
+    "  SELECT id FROM dock_perf_sessions ORDER BY id ASC LIMIT ?);";
+  if (sqlite3_prepare_v2(db, delete_sessions_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    warn("prune sessions prepare failed: " + std::string(sqlite3_errmsg(db)));
+    return false;
+  }
+  sqlite3_bind_int(stmt, 1, batch);
+  rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    warn("prune sessions failed: " + std::string(sqlite3_errmsg(db)));
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -134,12 +205,17 @@ DockPerfLogger::DockPerfLogger()
   if (!create_tables()) {
     enabled_ = false;
     close_db_locked();
+    return;
   }
+  // 清理历史库或上次进程异常中断后遗留的超量会话, 并把 WAL 合并回主库
+  prune_old_sessions_locked();
+  checkpoint_locked();
 }
 
 DockPerfLogger::~DockPerfLogger()
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  checkpoint_locked();
   close_db_locked();
   enabled_ = false;
 }
@@ -171,6 +247,76 @@ bool DockPerfLogger::exec_sql(const char * sql)
 bool DockPerfLogger::create_tables()
 {
   return exec_sql(kCreateTablesSql);
+}
+
+void DockPerfLogger::checkpoint_locked()
+{
+  if (db_ == nullptr) {
+    return;
+  }
+  int log_frames = 0;
+  int checkpointed_frames = 0;
+  const int rc = sqlite3_wal_checkpoint_v2(
+    db_, nullptr, SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &checkpointed_frames);
+  if (rc != SQLITE_OK) {
+    warn(
+      "sqlite wal checkpoint failed (rc=" + std::to_string(rc) + "): " +
+      std::string(sqlite3_errmsg(db_)));
+  }
+}
+
+bool DockPerfLogger::prune_old_sessions_locked()
+{
+  if (db_ == nullptr) {
+    return false;
+  }
+
+  int64_t count = 0;
+  if (!query_session_count(db_, count)) {
+    return false;
+  }
+  if (count <= kMaxSessionCount) {
+    return true;
+  }
+
+  if (!exec_sql("BEGIN IMMEDIATE;")) {
+    return false;
+  }
+  if (!query_session_count(db_, count)) {
+    exec_sql("ROLLBACK;");
+    return false;
+  }
+
+  int64_t pruned_total = 0;
+  while (count > kMaxSessionCount) {
+    if (!delete_oldest_sessions(db_, kPruneBatchSize)) {
+      exec_sql("ROLLBACK;");
+      return false;
+    }
+    int64_t remaining = 0;
+    if (!query_session_count(db_, remaining)) {
+      exec_sql("ROLLBACK;");
+      return false;
+    }
+    if (remaining >= count) {
+      warn("prune did not reduce session count, rolling back");
+      exec_sql("ROLLBACK;");
+      return false;
+    }
+    pruned_total += count - remaining;
+    count = remaining;
+  }
+
+  if (!exec_sql("COMMIT;")) {
+    exec_sql("ROLLBACK;");
+    return false;
+  }
+  if (pruned_total > 0) {
+    info(
+      "pruned " + std::to_string(pruned_total) + " oldest sessions, remaining " +
+      std::to_string(count));
+  }
+  return true;
 }
 
 void DockPerfLogger::close_db_locked()
@@ -243,6 +389,9 @@ void DockPerfLogger::begin_session(const std::string & session_id, double start_
   has_active_session_ = true;
   active_session_id_ = session_id;
   active_session_row_id_ = sqlite3_last_insert_rowid(db_);
+
+  // 插入新会话后检查保留上限; 失败只告警, 不影响本次回充
+  prune_old_sessions_locked();
 }
 
 void DockPerfLogger::set_start_pose(
@@ -570,12 +719,21 @@ void DockPerfLogger::finish_session(
     }
   }
 
+  bool committed = false;
   if (ok) {
-    if (!exec_sql("COMMIT;")) {
+    if (exec_sql("COMMIT;")) {
+      committed = true;
+    } else {
       exec_sql("ROLLBACK;");
     }
   } else if (transaction_started) {
     exec_sql("ROLLBACK;");
+  }
+
+  if (committed) {
+    // 会话统计提交后再检查一次保留上限(兜底), 然后合并 WAL 到主库
+    prune_old_sessions_locked();
+    checkpoint_locked();
   }
 
   // 无论数据库是否成功写入，都结束当前内存中的 session 状态

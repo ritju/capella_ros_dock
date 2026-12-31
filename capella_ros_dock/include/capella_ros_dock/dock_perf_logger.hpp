@@ -90,6 +90,8 @@ private:
     const std::string & exit_reason);
   void reset_session_state_locked();
   void close_db_locked();
+  void checkpoint_locked();
+  bool prune_old_sessions_locked();
 
   static double normalize_angle(double angle);
 

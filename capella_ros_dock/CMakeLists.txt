@@ -170,6 +170,12 @@ install(DIRECTORY launch params
 DESTINATION share/${PROJECT_NAME}
 )
 
+# offline docking performance analysis tool (run via `ros2 run capella_ros_dock analyze_dock_perf.py`)
+set(DOCK_PERF_ANALYZER ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/analyze_dock_perf.py)
+install(PROGRAMS ${DOCK_PERF_ANALYZER}
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_export_include_directories(include)
 ament_export_libraries(${libraries_names})
 ament_export_dependencies(${dependencies})
