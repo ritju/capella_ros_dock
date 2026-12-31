@@ -11,8 +11,17 @@
 #
 # 复位命令固定为 "map go <MapX> <MapY>"；MapX/MapY 是 map 坐标系下的复位坐标，
 # 必须从外部传入，没有默认值。
+#
+# 第一个参数 -PreRelease 为必填项，用于区分 LogWatch 服务器环境：
+#   $false：正式环境，保持现有 logwatch 命令不变；
+#   $true：预发布环境，所有 logwatch 命令都在命令名后追加
+#          -s https://tongji.noelex.net:10443
 # ============================================
 param(
+    [Parameter(Mandatory = $true)]
+    [Alias('IsPreRelease')]
+    [bool]$PreRelease,
+
     [Parameter(Mandatory = $true)]
     [string]$LWUserName,
 
@@ -49,6 +58,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+$PreReleaseServerUrl = 'https://tongji.noelex.net:10443'
+$LogWatchGlobalArgs = @()
+if ($PreRelease) {
+    $LogWatchGlobalArgs = @('-s', $PreReleaseServerUrl)
+}
 
 $InvariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
 $LogWatchExe = Join-Path $LogWatchDir 'logwatch.exe'
@@ -136,8 +151,12 @@ function Invoke-LogWatch {
         return $result
     }
 
+    $allArgs = @()
+    $allArgs += $LogWatchGlobalArgs
+    $allArgs += $ArgumentList
+
     $quotedArgs = @()
-    foreach ($arg in $ArgumentList) {
+    foreach ($arg in $allArgs) {
         $quotedArgs += (ConvertTo-ProcessArgument -Value ([string]$arg))
     }
 
@@ -411,6 +430,11 @@ try {
     Write-Host "固定复位命令: $resetCommand"
     Write-Host "测试轮数: $Count; 单轮超时: $AttemptTimeoutSeconds 秒; 状态采样: $ProbeSampleSeconds 秒; 轮询间隔: $PollIntervalSeconds 秒"
     Write-Host "设备侧脚本: $RemoteScriptPath (容器: $ContainerName)"
+    if ($PreRelease) {
+        Write-Host "LogWatch 服务器环境: 预发布（所有 logwatch 命令追加 -s $PreReleaseServerUrl）"
+    } else {
+        Write-Host 'LogWatch 服务器环境: 正式（不追加 -s）'
+    }
 
     # 登录一次
     $login = Invoke-LogWatch -ArgumentList @('login', '-u', $LWUserName, '-p', $LWPasswd) -TimeoutSeconds $LoginTimeoutSeconds
