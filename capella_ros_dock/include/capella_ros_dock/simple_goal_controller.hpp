@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "capella_ros_dock/behaviors_scheduler.hpp"
+#include "capella_ros_dock/dock_perf_logger.hpp"
 #include "capella_ros_dock/utils.hpp"
 #include "geometry_msgs/msg/point.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -72,6 +73,14 @@ double last_collision_blocked_time_ = -1.0;
 
 void set_charge_error_callback(std::function<void(uint16_t, const std::string &)> cb);
 
+// 回充性能日志: 阶段切换回调, 由 DockingBehavior 注入
+using PhaseTransitionCallback = std::function<void(
+    const std::string & old_phase,
+    const std::string & new_phase,
+    bool normal_transition,
+    const DockPerfPoseSnapshot & snapshot)>;
+void set_phase_transition_callback(PhaseTransitionCallback cb);
+
 void report_charge_error(uint16_t code, const std::string & message);
 
 void note_collision_blocked();
@@ -108,7 +117,7 @@ enum class NavigateStates
 /// @param current_state 当前state
 /// @param target_state  目标state
 /// @return 返回为空
-void change_state(NavigateStates& current_state, NavigateStates target_state, const double& current_state_start_time, const double& current_state_timeout);
+void change_state(NavigateStates& current_state, NavigateStates target_state, const double& current_state_start_time, const double& current_state_timeout, bool normal_transition = true);
 
 bool check_current_state_timeout();
 
@@ -270,6 +279,8 @@ double current_state_timeout_;
 
 // 保存机器人的信息
 RobotInfo robot_info_;
+// 回充性能日志阶段切换回调
+PhaseTransitionCallback phase_transition_callback_;
 // map下的机器人位姿
 tf2::Transform tf_robot_map_;
 double robot_x_map_;

@@ -492,7 +492,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -681,7 +681,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -753,7 +753,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -851,7 +851,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -955,7 +955,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -1022,7 +1022,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -1117,7 +1117,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
                             capella_ros_dock_msgs::msg::ChargeErrorCode::BLUETOOTH_CONNECT_ERROR,
                             "bluetooth connect error: bluetooth disconnected more than " +
                             std::to_string(static_cast<int>(params_ptr->bluetooth_lost_report_delay)) + "s in low speed mode");
-                        change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+                        change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
                         return servo_vel;
                     }
                     RCLCPP_INFO_THROTTLE(logger_, *clock_, 2000, "bluetooth disconnected, waiting ......");
@@ -1248,7 +1248,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             return servo_vel;
         }
 
@@ -1292,7 +1292,7 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
         b_timeout_current_state = check_current_state_timeout();
         if (b_timeout_current_state)
         {
-            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0);
+            change_state(current_state_, NavigateStates::INIT, clock_->now().seconds(), 1.0, false);
             undocking = false;
             return servo_vel;
         }
@@ -1332,13 +1332,29 @@ BehaviorsScheduler::optional_output_t SimpleGoalController::get_velocity_for_pos
     RCLCPP_DEBUG(logger_, "cost %d ms.", (int)time_cost);
     return servo_vel;
 }
-void SimpleGoalController::change_state(NavigateStates& current_state, NavigateStates target_state, const double& current_state_start_time, const double& current_state_timeout)
+void SimpleGoalController::change_state(NavigateStates& current_state, NavigateStates target_state, const double& current_state_start_time, const double& current_state_timeout, bool normal_transition)
 {
-    RCLCPP_INFO(logger_, "change current state from %s to %s", magic_enum::enum_name(current_state).data(), magic_enum::enum_name(target_state).data());
+    const std::string old_phase(magic_enum::enum_name(current_state).data());
+    const std::string new_phase(magic_enum::enum_name(target_state).data());
+    RCLCPP_INFO(logger_, "change current state from %s to %s", old_phase.c_str(), new_phase.c_str());
+    if (phase_transition_callback_) {
+        DockPerfPoseSnapshot snapshot;
+        snapshot.map_x = robot_x_map_;
+        snapshot.map_y = robot_y_map_;
+        snapshot.map_yaw = robot_yaw_map_;
+        snapshot.charger_x = robot_x_charger_;
+        snapshot.charger_y = robot_y_charger_;
+        snapshot.charger_yaw = robot_yaw_charger_;
+        phase_transition_callback_(old_phase, new_phase, normal_transition, snapshot);
+    }
     current_state = target_state;
     current_state_start_time_ = current_state_start_time;
     current_state_timeout_ = current_state_timeout;
     pre_time_ = clock_->now().seconds();
+}
+void SimpleGoalController::set_phase_transition_callback(PhaseTransitionCallback cb)
+{
+    phase_transition_callback_ = std::move(cb);
 }
 bool SimpleGoalController::check_current_state_timeout()
 {

@@ -34,6 +34,7 @@ find_package(nav2_util REQUIRED)
 find_package(ament_cmake REQUIRED)
 find_package(nav2_common REQUIRED)
 find_package(magic_enum CONFIG REQUIRED)
+find_package(SQLite3 REQUIRED)
 
 set(dependencies
   angles
@@ -83,6 +84,7 @@ target_sources(
   src/motion_control_node.cpp
   src/docking_behavior.cpp
   src/simple_goal_controller.cpp
+  src/dock_perf_logger.cpp
   # src/reflex_behavior.cpp
   # src/drive_goal_behaviors.cpp
   # src/wall_follow_behavior.cpp
@@ -91,7 +93,7 @@ target_sources(
 target_include_directories(motion_control_lib PUBLIC include)
 ament_target_dependencies(motion_control_lib
   ${dependencies})
-target_link_libraries(motion_control_lib magic_enum::magic_enum)
+target_link_libraries(motion_control_lib magic_enum::magic_enum SQLite::SQLite3)
 rclcpp_components_register_node(motion_control_lib
   PLUGIN "capella_ros_dock::MotionControlNode"
   EXECUTABLE motion_control)

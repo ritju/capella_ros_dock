@@ -2,7 +2,9 @@
 
 #include "capella_ros_dock/docking_behavior.hpp"
 
+#include <chrono>
 #include <memory>
+#include <unistd.h>
 
 namespace capella_ros_dock
 {
@@ -28,6 +30,19 @@ DockingBehavior::DockingBehavior(
 	last_feedback_time_ = clock_->now();
 	this->params_ptr = params_ptr;
 	goal_controller_ = std::make_shared<SimpleGoalController>(node_base_interface, node_clock_interface, node_logging_interface, node_topics_interface, params_ptr);
+
+	// 回充性能日志: 独立类, 由环境变量 DOCK_PERF_ENABLE / DOCK_PERF_DB_PATH 控制
+	perf_logger_ = std::make_unique<DockPerfLogger>();
+	RCLCPP_INFO(logger_, "dock perf logger: %s, db: %s",
+		perf_logger_->enabled() ? "enabled" : "disabled", perf_logger_->db_path().c_str());
+	goal_controller_->set_phase_transition_callback(
+		[this](const std::string & old_phase, const std::string & new_phase,
+			bool normal_transition, const DockPerfPoseSnapshot & snapshot) {
+			if (perf_session_active_ && perf_logger_ && perf_logger_->enabled()) {
+				perf_logger_->on_phase_transition(old_phase, new_phase, normal_transition,
+					snapshot, clock_->now().seconds());
+			}
+		});
 
 	// /charge/error_info: 只上报不可重试的错误码, 停止/收尾由上层(charge_manager 下发 stop)触发
 	charge_error_info_pub_ = rclcpp::create_publisher<capella_ros_dock_msgs::msg::ChargeErrorInfo>(
@@ -282,6 +297,7 @@ void DockingBehavior::raw_vel_sub_callback(capella_ros_msg::msg::Velocities raw_
 void DockingBehavior::odom_sub_callback(nav_msgs::msg::Odometry odom)
 {
 	this->odom_msg = odom;
+	this->odom_received_ = true;
 }
 
 
@@ -343,6 +359,19 @@ void DockingBehavior::handle_dock_servo_accepted(
 	session_id_ = goal->session_id;
 	charge_error_reported_ = false;
 	reported_charge_error_code_ = 0;
+
+	// 回充性能日志: 每个 Dock action 对应一条 session
+	abort_active_perf_session("dock session aborted: new dock goal started before previous session finished");
+	perf_session_active_ = false;
+	perf_start_pose_recorded_ = false;
+	perf_session_id_.clear();
+	if (perf_logger_ && perf_logger_->enabled()) {
+		perf_session_id_ = session_id_.empty() ? make_perf_session_id() : session_id_;
+		perf_logger_->begin_session(perf_session_id_, clock_->now().seconds());
+		perf_session_active_ = true;
+		perf_has_last_pose_ = false;
+		RCLCPP_INFO(logger_, "dock perf session: %s", perf_session_id_.c_str());
+	}
 	tf2::convert(goal->delta, delta_offset_);
 
 	RCLCPP_INFO(logger_, "Dock goal => request.mac: %s, marker: %s, protocol: %s, delta: %f, %f, %f",
@@ -426,6 +455,13 @@ void DockingBehavior::handle_dock_servo_accepted(
 			capella_ros_dock_msgs::msg::ChargeErrorCode::INTERFACE_FAILED,
 			"dock failed: dock servo behavior failed to start");
 		goal_handle->abort(result);
+		{
+			tf2::Transform robot_pose(tf2::Transform::getIdentity());
+			const std::lock_guard<std::mutex> lock(robot_pose_mutex_);
+			robot_pose = last_robot_pose_;
+			finish_perf_session(false, "dock failed: dock servo behavior failed to start",
+				result->code, tf2::Transform::getIdentity(), robot_pose);
+		}
 		running_dock_action_ = false;
 	}
 	last_feedback_time_ = clock_->now();
@@ -438,6 +474,33 @@ BehaviorsScheduler::optional_output_t DockingBehavior::execute_dock_servo(
 {
 	this->tf_robot_map = current_state.pose;
 	BehaviorsScheduler::optional_output_t servo_cmd;
+	// Get next command
+	tf2::Transform robot_pose(tf2::Transform::getIdentity());
+	{
+		const std::lock_guard<std::mutex> lock(robot_pose_mutex_);
+		robot_pose = last_robot_pose_;
+	}
+	// 回充性能日志: 记录开始位姿与初始阶段, 并累计本次 session 的 odom 位移
+	if (perf_session_active_ && perf_logger_ && perf_logger_->enabled()) {
+		const double now = clock_->now().seconds();
+		if (!perf_start_pose_recorded_) {
+			const DockPerfPoseSnapshot snapshot = make_perf_snapshot(current_state.pose, robot_pose);
+			perf_logger_->set_start_pose(snapshot,
+				current_state.charger_pose.getOrigin().x(),
+				current_state.charger_pose.getOrigin().y(),
+				tf2::getYaw(current_state.charger_pose.getRotation()));
+			perf_logger_->start_initial_phase("INIT", snapshot, now);
+			perf_start_pose_recorded_ = true;
+		}
+		perf_last_robot_pose_map_ = current_state.pose;
+		perf_last_robot_pose_charger_ = robot_pose;
+		perf_has_last_pose_ = true;
+		if (odom_received_) {
+			perf_logger_->update_odom(odom_msg.pose.pose.position.x,
+				odom_msg.pose.pose.position.y,
+				tf2::getYaw(odom_msg.pose.pose.orientation), now);
+		}
+	}
 	// Handle if goal is cancelling
 	if (goal_handle->is_canceling()) {
 		RCLCPP_INFO(logger_, "Cancelling the goal.");
@@ -445,6 +508,9 @@ BehaviorsScheduler::optional_output_t DockingBehavior::execute_dock_servo(
 		result->is_docked = is_docked_;
 		result->code = capella_ros_dock_msgs::msg::ChargeErrorCode::CANCELLED;
 		goal_handle->canceled(result);
+		finish_perf_session(false, "cancelled",
+			capella_ros_dock_msgs::msg::ChargeErrorCode::CANCELLED,
+			current_state.pose, robot_pose);
 		goal_controller_->reset();
 		running_dock_action_ = false;
 		return servo_cmd;
@@ -454,12 +520,6 @@ BehaviorsScheduler::optional_output_t DockingBehavior::execute_dock_servo(
 	if (clock_->now() - action_start_time_ > timeout_dock_action_) {
 		RCLCPP_INFO(logger_, "Dock Servo Goal Exceeded Runtime");
 		exceeded_runtime = true;
-	}
-	// Get next command
-	tf2::Transform robot_pose(tf2::Transform::getIdentity());
-	{
-		const std::lock_guard<std::mutex> lock(robot_pose_mutex_);
-		robot_pose = last_robot_pose_;
 	}
 	// auto hazards = current_state.hazards;
 	// 状态机每 tick 输出的当前阶段与原因, 只在本次调用内使用
@@ -499,10 +559,12 @@ BehaviorsScheduler::optional_output_t DockingBehavior::execute_dock_servo(
 		RCLCPP_INFO(logger_, "Dock Goal timout at state %s, infos: %s", state.c_str(), infos.c_str());
 		auto result = std::make_shared<capella_ros_dock_msgs::action::Dock::Result>();
 		result->is_docked = is_docked_;
-		result->code = report_charge_error(
-			capella_ros_dock_msgs::msg::ChargeErrorCode::TIMEOUT_CHANGE_POSE,
-			"timeout change pose: dock goal timeout at state " + state);
+		const std::string failure_reason = "timeout change pose: dock goal timeout at state " + state;
+		const uint16_t code = report_charge_error(
+			capella_ros_dock_msgs::msg::ChargeErrorCode::TIMEOUT_CHANGE_POSE, failure_reason);
+		result->code = code;
 		goal_handle->abort(result);
+		finish_perf_session(false, failure_reason, code, current_state.pose, robot_pose);
 
 		goal_controller_->reset();
 		running_dock_action_ = false;
@@ -524,20 +586,28 @@ BehaviorsScheduler::optional_output_t DockingBehavior::execute_dock_servo(
 				result->is_docked = true;
 				result->code = capella_ros_dock_msgs::msg::ChargeErrorCode::SUCCESS;
 				RCLCPP_INFO(logger_, "Dock Servo Goal Succeeded\n");
+				if (perf_session_active_ && perf_logger_ && perf_logger_->enabled()) {
+					perf_logger_->mark_success(make_charge_snapshot(), clock_->now().seconds());
+				}
 				goal_handle->succeed(result);
+				finish_perf_session(true, "",
+					capella_ros_dock_msgs::msg::ChargeErrorCode::SUCCESS,
+					current_state.pose, robot_pose);
 			} else {
 				result->is_docked = false;
+				std::string failure_reason;
 				if (exceeded_runtime) {
+					failure_reason = "exceed runtime: dock action exceeded runtime without being docked";
 					result->code = report_charge_error(
-						capella_ros_dock_msgs::msg::ChargeErrorCode::EXCEED_RUNTIME,
-						"exceed runtime: dock action exceeded runtime without being docked");
+						capella_ros_dock_msgs::msg::ChargeErrorCode::EXCEED_RUNTIME, failure_reason);
 				} else {
+					failure_reason = "not in position: dock action finished without charger contact";
 					result->code = report_charge_error(
-						capella_ros_dock_msgs::msg::ChargeErrorCode::NOT_IN_POSITION,
-						"not in position: dock action finished without charger contact");
+						capella_ros_dock_msgs::msg::ChargeErrorCode::NOT_IN_POSITION, failure_reason);
 				}
 				RCLCPP_INFO(logger_, "Dock Servo Goal Aborted\n");
 				goal_handle->abort(result);
+				finish_perf_session(false, failure_reason, result->code, current_state.pose, robot_pose);
 			}
 			goal_controller_->reset();
 			running_dock_action_ = false;
@@ -575,6 +645,7 @@ void DockingBehavior::handle_undock_accepted(
 		rclcpp_action::ServerGoalHandle<capella_ros_service_interfaces::action::Undock> > goal_handle)
 {
 	// Create new Docking Action
+	abort_active_perf_session("dock session aborted: undock goal started");
 	running_undock_action_ = true;
 	running_dock_action_ = false;
 	action_start_time_ = clock_->now();
@@ -732,6 +803,11 @@ void DockingBehavior::charge_state_callback(capella_ros_service_interfaces::msg:
 		this->contact_state_last_ = this->is_docked_;
 	}
 	this->bluetooth_connected = !(msg->pid.compare("") == 0);
+	{
+		const std::lock_guard<std::mutex> lock(charge_state_mutex_);
+		last_charge_state_ = *msg;
+		has_charge_state_ = true;
+	}
 }
 
 void DockingBehavior::robot_pose_callback(aruco_msgs::msg::PoseWithId::ConstSharedPtr msg)
@@ -753,6 +829,76 @@ void DockingBehavior::robot_pose_callback(aruco_msgs::msg::PoseWithId::ConstShar
 //   const std::lock_guard<std::mutex> lock(dock_pose_mutex_);
 //   tf2::convert(msg->pose, last_dock_pose_);
 // }
+
+DockPerfPoseSnapshot DockingBehavior::make_perf_snapshot(
+	const tf2::Transform & robot_pose_map,
+	const tf2::Transform & robot_pose_charger) const
+{
+	DockPerfPoseSnapshot snapshot;
+	snapshot.map_x = robot_pose_map.getOrigin().getX();
+	snapshot.map_y = robot_pose_map.getOrigin().getY();
+	snapshot.map_yaw = tf2::getYaw(robot_pose_map.getRotation());
+	snapshot.charger_x = robot_pose_charger.getOrigin().getX();
+	snapshot.charger_y = robot_pose_charger.getOrigin().getY();
+	snapshot.charger_yaw = tf2::getYaw(robot_pose_charger.getRotation());
+	return snapshot;
+}
+
+DockPerfChargeSnapshot DockingBehavior::make_charge_snapshot() const
+{
+	DockPerfChargeSnapshot snapshot;
+	const std::lock_guard<std::mutex> lock(charge_state_mutex_);
+	if (has_charge_state_) {
+		snapshot.valid = true;
+		snapshot.left_dis_sensor = last_charge_state_.left_dis_sensor;
+		snapshot.right_dis_sensor = last_charge_state_.right_dis_sensor;
+	}
+	return snapshot;
+}
+
+void DockingBehavior::finish_perf_session(
+	bool success,
+	const std::string & failure_reason,
+	uint16_t error_code,
+	const tf2::Transform & robot_pose_map,
+	const tf2::Transform & robot_pose_charger)
+{
+	if (!perf_session_active_ || !perf_logger_) {
+		return;
+	}
+	perf_logger_->finish_session(success, failure_reason, static_cast<int>(error_code),
+		make_perf_snapshot(robot_pose_map, robot_pose_charger), clock_->now().seconds());
+	perf_session_active_ = false;
+	perf_start_pose_recorded_ = false;
+	perf_has_last_pose_ = false;
+}
+
+std::string DockingBehavior::make_perf_session_id() const
+{
+	const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	return "dock-" + std::to_string(now_ms) + "-" +
+		std::to_string(static_cast<long long>(::getpid()));
+}
+
+void DockingBehavior::abort_active_perf_session(const std::string & reason)
+{
+	if (!perf_session_active_ || !perf_logger_) {
+		return;
+	}
+	tf2::Transform robot_pose_map(tf2::Transform::getIdentity());
+	tf2::Transform robot_pose_charger(tf2::Transform::getIdentity());
+	if (perf_has_last_pose_) {
+		robot_pose_map = perf_last_robot_pose_map_;
+		robot_pose_charger = perf_last_robot_pose_charger_;
+	}
+	perf_logger_->finish_session(false, reason,
+		static_cast<int>(capella_ros_dock_msgs::msg::ChargeErrorCode::UNKNOWN),
+		make_perf_snapshot(robot_pose_map, robot_pose_charger), clock_->now().seconds());
+	perf_session_active_ = false;
+	perf_start_pose_recorded_ = false;
+	perf_has_last_pose_ = false;
+}
 
 void DockingBehavior::calibrate_docked_distance_offset(
 	const tf2::Transform & docked_robot_pose,

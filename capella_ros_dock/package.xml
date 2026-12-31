@@ -20,6 +20,7 @@
   <depend>libopencv-dev</depend>
   <depend>image_transport</depend>
   <depend>nav2_common</depend>
+  <depend>libsqlite3-dev</depend>
 
   <depend>capella_ros_msg</depend>
   <depend>aruco_msgs</depend>

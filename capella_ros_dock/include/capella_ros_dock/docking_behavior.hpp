@@ -6,11 +6,15 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <string>
 
 #include "capella_ros_dock_msgs/action/dock.hpp"
 #include "capella_ros_dock_msgs/action/undock.hpp"
 #include "capella_ros_dock/behaviors_scheduler.hpp"
+#include "capella_ros_dock/dock_perf_logger.hpp"
 #include "capella_ros_dock/simple_goal_controller.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -85,6 +89,20 @@ void robot_pose_callback(aruco_msgs::msg::PoseWithId::ConstSharedPtr msg);
 // void dock_pose_callback(geometry_msgs::msg::PoseStamped::ConstSharedPtr msg);
 void dock_visible_callback(capella_ros_service_interfaces::msg::ChargeMarkerVisible::ConstSharedPtr msg);
 void charge_state_callback(capella_ros_service_interfaces::msg::ChargeState::ConstSharedPtr msg);
+
+// 回充性能日志辅助
+DockPerfPoseSnapshot make_perf_snapshot(
+	const tf2::Transform & robot_pose_map,
+	const tf2::Transform & robot_pose_charger) const;
+DockPerfChargeSnapshot make_charge_snapshot() const;
+void finish_perf_session(
+	bool success,
+	const std::string & failure_reason,
+	uint16_t error_code,
+	const tf2::Transform & robot_pose_map,
+	const tf2::Transform & robot_pose_charger);
+std::string make_perf_session_id() const;
+void abort_active_perf_session(const std::string & reason);
 
 rclcpp_action::GoalResponse handle_dock_servo_goal(
 	const rclcpp_action::GoalUUID & uuid,
@@ -168,6 +186,19 @@ rclcpp::Publisher<capella_ros_dock_msgs::msg::ChargerContactConditionType>::Shar
 rclcpp::Publisher<capella_ros_dock_msgs::msg::ChargeErrorInfo>::SharedPtr charge_error_info_pub_;
 std::string session_id_;
 bool charge_error_reported_ {false};
+// 回充性能日志(session 级)
+std::unique_ptr<DockPerfLogger> perf_logger_;
+std::string perf_session_id_;
+bool perf_session_active_ {false};
+bool perf_start_pose_recorded_ {false};
+tf2::Transform perf_last_robot_pose_map_;
+tf2::Transform perf_last_robot_pose_charger_;
+bool perf_has_last_pose_ {false};
+// 最新 /charger/state, 供成功时补充充电桩距离传感器读数
+mutable std::mutex charge_state_mutex_;
+capella_ros_service_interfaces::msg::ChargeState last_charge_state_;
+bool has_charge_state_ {false};
+std::atomic<bool> odom_received_ {false};
 uint16_t reported_charge_error_code_ {0};
 
 /// 上报不可重试错误, 返回本次流程生效的错误码(已上报过则返回首个码)
