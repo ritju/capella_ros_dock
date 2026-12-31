@@ -80,11 +80,11 @@ std::string lower_copy(const char * value)
 
 DockPerfLogger::DockPerfLogger()
 {
-  enabled_ = true;
+  enabled_ = false;
   if (const char * enable = std::getenv("DOCK_PERF_ENABLE")) {
     const std::string value = lower_copy(enable);
-    if (value == "0" || value == "false" || value == "no" || value == "off") {
-      enabled_ = false;
+    if (value == "1" || value == "true" || value == "yes" || value == "on") {
+      enabled_ = true;
     }
   }
 
